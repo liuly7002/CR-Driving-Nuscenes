@@ -9,15 +9,16 @@ from torchvision import transforms as T
 from CRBEV.augment import hard as augmenter
 
 class CR_Data(Dataset):
-	def __init__(self, root, data_folders, img_aug=False):
+	def __init__(self, root, data_folders, img_aug=False, pred_len=6):
 		self.root = root
 		self.img_aug = img_aug
+		self.pred_len = pred_len
 		self._batch_read_number = 0
 
 		self.front_img = []
 		self.graph = []
-		self.graph_seg = []  # seg
-		self.graph_occ = []  # occ
+		self.graph_seg = []  # seg (optional)
+		self.graph_occ = []  # occ (optional)
 		self.x = []
 		self.y = []
 		self.command = []
@@ -26,30 +27,28 @@ class CR_Data(Dataset):
 		self.theta = []
 		self.speed = []
 
-
-		self.value = []
-		self.feature = []
-		self.action = []
-		self.action_mu = []
-		self.action_sigma = []
-
 		self.future_x = []
 		self.future_y = []
 		self.future_theta = []
 
-		self.future_feature = []
-		self.future_action = []
-		self.future_action_mu = []
-		self.future_action_sigma = []
-		self.future_only_ap_brake = []
-
 		self.x_command = []
 		self.y_command = []
 		self.command = []
-		self.only_ap_brake = []
 
 		for sub_root in data_folders:
-			data = np.load(os.path.join(sub_root, "packed_data_normal.npy"), allow_pickle=True).item()
+			packed_path = os.path.join(sub_root, "packed_data_normal.npy")
+			data = np.load(packed_path, allow_pickle=True).item()
+			# Only real nuScenes supervision is required. No Roach teacher fields.
+			n = len(data['front_img_5'])
+			required = ('x_target', 'y_target', 'target_command', 'risk_map_18x18_6',
+			            'input_x', 'input_y', 'input_theta', 'speed',
+			            'future_x', 'future_y', 'future_theta')
+			for key in required:
+				if len(data[key]) != n:
+					raise ValueError(f"Inconsistent field {key} in {packed_path}")
+			for key in ('future_x', 'future_y', 'future_theta'):
+				if any(len(v) != self.pred_len for v in data[key]):
+					raise ValueError(f"{packed_path}: {key} must have {self.pred_len} real future keyframes. Regenerate packed data.")
 
 			self.x_command += data['x_target']
 			self.y_command += data['y_target']
@@ -58,11 +57,12 @@ class CR_Data(Dataset):
 			self.front_img += data['front_img_5']
 			self.graph += data['risk_map_18x18_6']
 
-			# seg
-			self.graph_seg += data['bev_seg_label']
-			# occ
-			self.graph_occ += data['bev_occ_label']
-
+			# seg / occ: retain support when provided; do not require them for CR-BEV.
+			for key, dest in (('bev_seg_label', self.graph_seg), ('bev_occ_label', self.graph_occ)):
+				values = data.get(key, [None] * n)
+				if len(values) != n:
+					raise ValueError(f"Inconsistent field {key} in {packed_path}")
+				dest.extend(values)
 
 			self.x += data['input_x']
 			self.y += data['input_y']
@@ -73,111 +73,79 @@ class CR_Data(Dataset):
 			self.future_y += data['future_y']
 			self.future_theta += data['future_theta']
 
-			self.future_feature += data['future_feature']
-			self.future_action += data['future_action']
-			self.future_action_mu += data['future_action_mu']
-			self.future_action_sigma += data['future_action_sigma']
-			self.future_only_ap_brake += data['future_only_ap_brake']
-
-			self.value += data['value']
-			self.feature += data['feature']
-			self.action += data['action']
-			self.action_mu += data['action_mu']
-			self.action_sigma += data['action_sigma']
-			self.only_ap_brake += data['only_ap_brake']
-
+		if not self.front_img:
+			raise ValueError('Empty dataset: ' + str(data_folders))
+		# Keep optional keys uniform across batches (default collation requires it).
+		for values in (self.graph_seg, self.graph_occ):
+			if any(v is not None for v in values) and not all(v is not None for v in values):
+				raise ValueError('Optional BEV label must be provided for all samples or none')
 		self._im_transform = T.Compose([T.ToTensor(), T.Normalize(mean=[0.485,0.456,0.406], std=[0.229,0.224,0.225])])
 
 	def __len__(self):
 		"""Returns the length of the dataset. """
 		return len(self.front_img)
 
+	def _path(self, relative_path):
+		return os.path.join(self.root, relative_path.lstrip('/'))
+
+	def _read_image(self, path):
+		with Image.open(self._path(path)) as src:
+			image = src.convert('RGB')
+			# Graph_Pred expects a 16 x 57 layer3 feature map: 256 x 900 image.
+			# Match the previous nuScenes loader: center crop to aspect ratio then resize.
+			w, h = image.size
+			tw, th = 900, 256
+			if w * th < h * tw:
+				nh = max(1, round(w * th / tw))
+				y = (h - nh) // 2
+				image = image.crop((0, y, w, y + nh))
+			elif w * th > h * tw:
+				nw = max(1, round(h * tw / th))
+				x = (w - nw) // 2
+				image = image.crop((x, 0, x + nw, h))
+			image = np.array(image.resize((tw, th), getattr(Image, 'Resampling', Image).BILINEAR))
+		if self.img_aug:
+			image = augmenter(self._batch_read_number).augment_image(image)
+		return self._im_transform(image)
+
 	def __getitem__(self, index):
 		"""Returns the item at index idx. """
 		data = dict()
-		data['front_img'] = self.front_img[index]
-		# data['risk_map_18x18_6'] = self.graph[index]
-
-		# data['bev_seg_label'] = self.graph_seg[index]
-		# data['bev_occ_label'] = self.graph_occ[index]
-
-		data['risk_map_18x18_6'] = []
-
-		data['bev_seg_label'] = []
-		data['bev_occ_label'] = []
-
-		num = 5
-		if self.img_aug:
-			data['front_img'] = torch.stack([
-				self._im_transform(augmenter(self._batch_read_number).augment_image(
-					np.array(Image.open(self.root + self.front_img[index][i]))))
-				for i in range(num)
-			])
-		else:
-			data['front_img'] = torch.stack([
-				self._im_transform(np.array(Image.open(self.root + self.front_img[index][i])))
-				for i in range(num)
-			])
-
-		# for i in range(num):
-		# 	with open(self.root + self.graph[index][i]) as jfile:
-		# 		data['risk_map_18x18_6'][i] = json.load(jfile)
-		# data['risk_map_18x18_6'] = torch.tensor(data['risk_map_18x18_6'], dtype=torch.long)
-
-		# # seg
-		# for i in range(num):
-		# 	with open(self.root + self.graph_seg[index][i]) as jfile:
-		# 		data['bev_seg_label'][i] = json.load(jfile)
-		# data['bev_seg_label'] = torch.tensor(data['bev_seg_label'], dtype=torch.long)
-
-		# # occ
-		# for i in range(num):
-		# 	with open(self.root + self.graph_occ[index][i]) as jfile:
-		# 		data['bev_occ_label'][i] = json.load(jfile)
-		# data['bev_occ_label'] = torch.tensor(data['bev_occ_label'], dtype=torch.long)
+		# The model only consumes frame 0. Never expose future images as inputs.
+		num = 1
+		data['front_img'] = torch.stack([
+			self._read_image(self.front_img[index][i]) for i in range(num)
+		])
 
 		# CR-BEV
+		data['risk_map_18x18_6'] = []
 		for i in range(num):
-			with open(self.root + self.graph[index][i]) as jfile:
-				data['risk_map_18x18_6'].append(json.load(jfile))
-
+			with open(self._path(self.graph[index][i])) as jfile:
+				label = np.asarray(json.load(jfile))
+				if label.shape != (18, 18) or label.dtype.kind not in 'iu' or np.any((label < 0) | (label > 5)):
+					raise ValueError(f"Invalid CR-BEV label: {self.graph[index][i]}")
+				data['risk_map_18x18_6'].append(label)
 		data['risk_map_18x18_6'] = torch.tensor(
-			data['risk_map_18x18_6'], dtype=torch.long
+			np.stack(data['risk_map_18x18_6']), dtype=torch.long
 		)
 
-		# Segmentation BEV
-		for i in range(num):
-			with open(self.root + self.graph_seg[index][i]) as jfile:
-				data['bev_seg_label'].append(json.load(jfile))
-
-		data['bev_seg_label'] = torch.tensor(
-			data['bev_seg_label'], dtype=torch.long
-		)
-
-		# Occupancy BEV
-		for i in range(num):
-			with open(self.root + self.graph_occ[index][i]) as jfile:
-				data['bev_occ_label'].append(json.load(jfile))
-
-		data['bev_occ_label'] = torch.tensor(
-			data['bev_occ_label'], dtype=torch.long
-		)
-
-		if index >= len(self.theta):
-			print(f"[WARN] Index {index}, theta  {len(self.theta)}")
-			theta_val = 0.
-		elif np.isnan(self.theta[index][0]):
-			self.theta[index][0] = 0.
-			theta_val = 0.
-		else:
-			theta_val = self.theta[index][0]
+		# Segmentation BEV / Occupancy BEV (optional ablation data)
+		for key, values in (('bev_seg_label', self.graph_seg), ('bev_occ_label', self.graph_occ)):
+			if values[index] is not None:
+				labels = []
+				for i in range(num):
+					with open(self._path(values[index][i])) as jfile:
+						labels.append(json.load(jfile))
+				data[key] = torch.tensor(labels, dtype=torch.long)
 
 		ego_x = self.x[index][0]
 		ego_y = self.y[index][0]
 		ego_theta = self.theta[index][0]
+		if np.isnan(ego_theta):
+			ego_theta = 0.
 
 		waypoints = []
-		for i in range(4):
+		for i in range(self.pred_len):
 			R = np.array([
 			[np.cos(np.pi/2+ego_theta), -np.sin(np.pi/2+ego_theta)],
 			[np.sin(np.pi/2+ego_theta),  np.cos(np.pi/2+ego_theta)]
@@ -185,30 +153,7 @@ class CR_Data(Dataset):
 			local_command_point = np.array([self.future_y[index][i]-ego_y, self.future_x[index][i]-ego_x])
 			local_command_point = R.T.dot(local_command_point)
 			waypoints.append(local_command_point)
-		data['waypoints'] = np.array(waypoints)
-
-		data['action'] = self.action[index]
-		data['action_mu'] = self.action_mu[index]
-		data['action_sigma'] = self.action_sigma[index]
-
-
-		future_only_ap_brake = self.future_only_ap_brake[index]
-		future_action_mu = self.future_action_mu[index]
-		future_action_sigma = self.future_action_sigma[index]
-
-		# use the average value of roach braking action when the brake is only performed by the rule-based detector
-		for i in range(len(future_only_ap_brake)):
-			if future_only_ap_brake[i]:
-				future_action_mu[i][0] = 0.8
-				future_action_sigma[i][0] = 5.5
-		data['future_action_mu'] = future_action_mu
-		data['future_action_sigma'] = future_action_sigma
-		data['future_feature'] = self.future_feature[index]
-
-		only_ap_brake = self.only_ap_brake[index]
-		if only_ap_brake:
-			data['action_mu'][0] = 0.8
-			data['action_sigma'][0] = 5.5
+		data['waypoints'] = np.array(waypoints, dtype=np.float32)
 
 		R = np.array([
 			[np.cos(np.pi/2+ego_theta), -np.sin(np.pi/2+ego_theta)],
@@ -220,13 +165,11 @@ class CR_Data(Dataset):
 
 		local_command_point_aim = np.array([(self.y_command[index]-ego_y), self.x_command[index]-ego_x] )
 		local_command_point_aim = R.T.dot(local_command_point_aim)
-		data['target_point_aim'] = local_command_point_aim[:2]
+		data['target_point_aim'] = local_command_point_aim[:2].astype(np.float32)
 
-		data['target_point'] = local_command_point_aim[:2]
+		data['target_point'] = data['target_point_aim']
 
-		data['speed'] = self.speed[index]
-		data['feature'] = self.feature[index]
-		data['value'] = self.value[index]
+		data['speed'] = np.asarray(self.speed[index], dtype=np.float32).reshape(1)
 		command = self.command[index]
 
 		if command < 0:
@@ -235,7 +178,7 @@ class CR_Data(Dataset):
 		assert command in [0, 1, 2, 3, 4, 5]
 		cmd_one_hot = [0] * 6
 		cmd_one_hot[command] = 1
-		data['target_command'] = torch.tensor(cmd_one_hot)		
+		data['target_command'] = torch.tensor(cmd_one_hot, dtype=torch.float32)
 
 		self._batch_read_number += 1
 		return data
@@ -264,14 +207,12 @@ def transform_2d_points(xyz, r1, t1_x, t1_y, r2, t2_x, t2_y):
 
 	c, s = np.cos(r1), np.sin(r1)
 	r1_to_world = np.matrix([[c, s, t1_x], [-s, c, t1_y], [0, 0, 1]])
-
 	# np.dot converts to a matrix, so we explicitly change it back to an array
 	world = np.asarray(r1_to_world @ xy1.T)
 
 	c, s = np.cos(r2), np.sin(r2)
 	r2_to_world = np.matrix([[c, s, t2_x], [-s, c, t2_y], [0, 0, 1]])
 	world_to_r2 = np.linalg.inv(r2_to_world)
-
 	out = np.asarray(world_to_r2 @ world).T
 	
 	# reset z-coordinate
@@ -288,17 +229,17 @@ def rot_to_mat(roll, pitch, yaw):
 		[np.cos(yaw), -np.sin(yaw), 0],
 		[np.sin(yaw), np.cos(yaw), 0],
 		[0, 0, 1]
-	])
+		])
 	pitch_matrix = np.array([
 		[np.cos(pitch), 0, -np.sin(pitch)],
 		[0, 1, 0],
 		[np.sin(pitch), 0, np.cos(pitch)]
-	])
+		])
 	roll_matrix = np.array([
 		[1, 0, 0],
 		[0, np.cos(roll), np.sin(roll)],
 		[0, -np.sin(roll), np.cos(roll)]
-	])
+		])
 
 	rotation_matrix = yaw_matrix.dot(pitch_matrix).dot(roll_matrix)
 	return rotation_matrix

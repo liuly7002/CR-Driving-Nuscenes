@@ -6,7 +6,6 @@ import torch
 import torch.optim as optim
 from torch.utils.data import DataLoader
 import torch.nn.functional as F
-from torch.distributions import Beta
 
 import pytorch_lightning as pl
 from pytorch_lightning.callbacks import ModelCheckpoint
@@ -31,53 +30,54 @@ class CR_planner(pl.LightningModule):
 		self.lr = lr
 		self.config = config
 		self.model = CRPlan(config)
-		self._load_weight()
-		self.load_ckpt()
+		# No Roach action/value/feature supervision on nuScenes.
+		# Keep optional TCP initialization, but do not require an RL teacher checkpoint.
+		if checkpoint_path is None:
+			self.load_ckpt()
 		self.val_counter = -1
 
 		if checkpoint_path is not None:
-			try:
-				checkpoint = torch.load(checkpoint_path, map_location='cpu')
-				self.load_state_dict(checkpoint['state_dict'])
-				print(f"Successfully loaded model from checkpoint: {checkpoint_path}")
-				if 'val_counter' in checkpoint:
-					self.val_counter = checkpoint['val_counter']
-				else:
-					import re
-					match = re.search(r'epoch=(\d+)', checkpoint_path)
-					if match:
-						self.val_counter = int(match.group(1))
-			except Exception as e:
-				print(f"Error loading checkpoint: {e}")
-
-	def _load_weight(self):
-		rl_state_dict = torch.load(self.config.rl_ckpt, map_location='cpu')['policy_state_dict']
-		self._load_state_dict(self.model.value_branch_traj, rl_state_dict, 'value_head')
-		self._load_state_dict(self.model.value_branch_ctrl, rl_state_dict, 'value_head')
-		self._load_state_dict(self.model.dist_mu, rl_state_dict, 'dist_mu')
-		self._load_state_dict(self.model.dist_sigma, rl_state_dict, 'dist_sigma')
-
-	def _load_state_dict(self, il_net, rl_state_dict, key_word):
-		rl_keys = [k for k in rl_state_dict.keys() if key_word in k]
-		il_keys = il_net.state_dict().keys()
-		assert len(rl_keys) == len(il_net.state_dict().keys()), f'mismatch number of layers loading {key_word}'
-		new_state_dict = OrderedDict()
-		for k_il, k_rl in zip(il_keys, rl_keys):
-			new_state_dict[k_il] = rl_state_dict[k_rl]
-		il_net.load_state_dict(new_state_dict)
+			checkpoint = torch.load(checkpoint_path, map_location='cpu')
+			self.load_state_dict(checkpoint['state_dict'])
+			print(f"Successfully loaded model from checkpoint: {checkpoint_path}")
+			if 'val_counter' in checkpoint:
+				self.val_counter = checkpoint['val_counter']
+			else:
+				import re
+				match = re.search(r'epoch=(\d+)', checkpoint_path)
+				if match:
+					self.val_counter = int(match.group(1))
 
 	def load_ckpt(self):
-		# load the pre-train weight(TCP)
-		ckpt = torch.load('./pretrain_weight.ckpt')
+		# load the pre-train weight(TCP), if available
+		path = self.config.pretrain_ckpt
+		if not path:
+			return
+		if not os.path.isfile(path):
+			if path == './pretrain_weight.ckpt':
+				print(f"[Init] {path} not found; use the backbone initialization.")
+				return
+			raise FileNotFoundError(path)
+		ckpt = torch.load(path, map_location='cpu')
 		ckpt = ckpt["state_dict"]
 		new_state_dict = OrderedDict()
+		model_state = self.model.state_dict()
 		for key, value in ckpt.items():
-			new_key = key.replace("model.", "")
-			new_state_dict[new_key] = value
+			new_key = key.replace("model.", "", 1) if key.startswith("model.") else key
+			if new_key in model_state and model_state[new_key].shape == value.shape:
+				new_state_dict[new_key] = value
+		if not new_state_dict:
+			raise ValueError(f"No compatible model weights in {path}")
 		self.model.load_state_dict(new_state_dict, strict=False)
+		print(f"[Init] Loaded {len(new_state_dict)} compatible tensors from {path}")
 	
 	def forward(self, batch):
-		pass
+		front_img = batch['front_img']
+		speed = batch['speed'].to(dtype=torch.float32).view(-1, 1) / 12.
+		target_point = batch['target_point'].to(dtype=torch.float32)
+		command = batch['target_command'].to(dtype=torch.float32)
+		state = torch.cat([speed, target_point, command], 1)
+		return self.model(front_img, state, target_point, 1, detach_graph_grad=self.config.detach_graph_grad)
 
 	def build_graph_loss(self, device, gamma):
 
@@ -150,13 +150,11 @@ class CR_planner(pl.LightningModule):
 
 		speed = batch['speed'].to(dtype=torch.float32).view(-1, 1) / 12.
 		target_point = batch['target_point'].to(dtype=torch.float32)
-		command = batch['target_command']
+		command = batch['target_command'].to(dtype=torch.float32)
 
 		state = torch.cat([speed, target_point, command], 1)
-		value = batch['value'].view(-1, 1)
-		feature = batch['feature']
 
-		gt_waypoints = batch['waypoints']
+		gt_waypoints = batch['waypoints'].to(dtype=torch.float32)
 		gt_graph = batch['risk_map_18x18_6'][:, 0, :, :]
 		gt_graph = self.prepare_graph_target(gt_graph)
 
@@ -173,45 +171,25 @@ class CR_planner(pl.LightningModule):
 		loss_fn = self.build_graph_loss(device=pred['graph'].device,gamma=2.7)
 		graph_loss = torch.abs(loss_fn(pred['graph'], gt_graph) * self.config.graph_weight)
 
-		dist_sup = Beta(batch['action_mu'], batch['action_sigma'])
-		dist_pred = Beta(pred['mu_branches'], pred['sigma_branches'])
-		kl_div = torch.distributions.kl_divergence(dist_sup, dist_pred)
-		action_loss = torch.mean(kl_div[:, 0]) * 0.5 + torch.mean(kl_div[:, 1]) * 0.5
-
 		speed_loss = F.l1_loss(pred['pred_speed'], speed) * self.config.speed_weight
 
-		value_loss = (F.mse_loss(pred['pred_value_traj'], value) + F.mse_loss(pred['pred_value_ctrl'], value)) * self.config.value_weight
-
-		feature_loss = (F.mse_loss(pred['pred_features_traj'], feature) + F.mse_loss(pred['pred_features_ctrl'], feature)) * self.config.features_weight
-
-		future_feature_loss = 0
-		future_action_loss = 0
-		for i in range(self.config.pred_len):
-			dist_sup = Beta(batch['future_action_mu'][i], batch['future_action_sigma'][i])
-			dist_pred = Beta(pred['future_mu'][i], pred['future_sigma'][i])
-			kl_div = torch.distributions.kl_divergence(dist_sup, dist_pred)
-			future_action_loss += torch.mean(kl_div[:, 0]) * 0.5 + torch.mean(kl_div[:, 1]) * 0.5
-			future_feature_loss += F.mse_loss(pred['future_feature'][i], batch['future_feature'][i]) * self.config.features_weight
-		future_feature_loss /= self.config.pred_len
-		future_action_loss /= self.config.pred_len
-
+		if pred['pred_wp'].shape != gt_waypoints.shape:
+			raise ValueError(f"Waypoint shape mismatch: {pred['pred_wp'].shape} vs {gt_waypoints.shape}")
 		wp_loss = F.l1_loss(pred['pred_wp'], gt_waypoints, reduction='none').mean()
 
-		loss = action_loss + speed_loss + value_loss + feature_loss + wp_loss + future_feature_loss + future_action_loss + graph_loss
+		# Only the three supervised tasks are optimized on nuScenes.
+		loss = speed_loss + wp_loss + graph_loss
 
 		self.log('train_graph_loss', graph_loss.item())
-		self.log('train_action_loss', action_loss.item())
 		self.log('train_speed_loss', speed_loss.item())
-		self.log('train_value_loss', value_loss.item())
-		self.log('train_feature_loss', feature_loss.item())
-		self.log('train_future_feature_loss', future_feature_loss.item())
-		self.log('train_future_action_loss', future_action_loss.item())
 		self.log('train_wp_loss_loss', wp_loss.item())
 		self.log('train_loss', loss.item())
 
 		return loss
 
 	def configure_optimizers(self):
+		# Keep the original parameter group for checkpoint compatibility; frozen
+		# legacy branches have no gradients and AdamW will not update them.
 		optimizer = optim.AdamW(
 			self.parameters(), 
 			lr=self.lr, 
@@ -232,26 +210,28 @@ class CR_planner(pl.LightningModule):
 
 		speed = batch['speed'].to(dtype=torch.float32).view(-1,1) / 12.
 		target_point = batch['target_point'].to(dtype=torch.float32)
-		command = batch['target_command']
+		command = batch['target_command'].to(dtype=torch.float32)
 		state = torch.cat([speed, target_point, command], 1)
 
-		value = batch['value'].view(-1, 1)
-		feature = batch['feature']
-		gt_waypoints = batch['waypoints']
+		gt_waypoints = batch['waypoints'].to(dtype=torch.float32)
 
 		gt_graph = batch['risk_map_18x18_6'][:, 0, :, :]
 		gt_graph = self.prepare_graph_target(gt_graph)
 
 		lambda_t = 1
 
+		if front_img.is_cuda:
+			torch.cuda.synchronize(front_img.device)
 		start_time = time.time()
 		pred = self.model(front_img, state, target_point, lambda_t, detach_graph_grad=self.config.detach_graph_grad)
 		# 推理后记录时间
+		if front_img.is_cuda:
+			torch.cuda.synchronize(front_img.device)
 		end_time = time.time()
 		inference_time = end_time - start_time  # 单次 batch 推理耗时（秒）
 
 		B = front_img.shape[0]  # batch size
-		fps = B / inference_time  # 估算 FPS
+		fps = B / max(inference_time, 1e-9)  # 估算 FPS
 		print(f"[Validation] Batch size: {B}, Inference time: {inference_time:.4f}s, FPS: {fps:.2f}")
 
 		# class_weights = [3.0, 7.8, 8.2, 8.0, 5.2, 5.5]
@@ -263,90 +243,47 @@ class CR_planner(pl.LightningModule):
 		loss_fn = self.build_graph_loss(device=pred['graph'].device,gamma=2.0)
 		graph_loss = torch.abs(loss_fn(pred['graph'], gt_graph) * self.config.graph_weight)
 
-		dist_sup = Beta(batch['action_mu'], batch['action_sigma'])
-		dist_pred = Beta(pred['mu_branches'], pred['sigma_branches'])
-		kl_div = torch.distributions.kl_divergence(dist_sup, dist_pred)
-		action_loss = torch.mean(kl_div[:, 0]) * 0.5 + torch.mean(kl_div[:, 1]) * 0.5
-
 		speed_loss = F.l1_loss(pred['pred_speed'], speed) * self.config.speed_weight
-
-		value_loss = (F.mse_loss(pred['pred_value_traj'], value) + F.mse_loss(pred['pred_value_ctrl'], value)) * self.config.value_weight
-
-		feature_loss = (F.mse_loss(pred['pred_features_traj'], feature) +F.mse_loss(pred['pred_features_ctrl'], feature)) * self.config.features_weight
-
+		if pred['pred_wp'].shape != gt_waypoints.shape:
+			raise ValueError(f"Waypoint shape mismatch: {pred['pred_wp'].shape} vs {gt_waypoints.shape}")
 		wp_loss = F.l1_loss(pred['pred_wp'], gt_waypoints, reduction='none').mean()
 
-		B = batch['action_mu'].shape[0]
-		batch_steer_l1 = 0 
-		batch_brake_l1 = 0
-		batch_throttle_l1 = 0
-		for i in range(B):
-			throttle, steer, brake = self.model.get_action(pred['mu_branches'][i], pred['sigma_branches'][i])
-			batch_throttle_l1 += torch.abs(throttle-batch['action'][i][0])
-			batch_steer_l1 += torch.abs(steer-batch['action'][i][1])
-			batch_brake_l1 += torch.abs(brake-batch['action'][i][2])
+		val_loss = wp_loss + speed_loss + graph_loss
+		# Six-waypoint displacement metrics in meters (not additional losses).
+		distance = torch.norm(pred['pred_wp'] - gt_waypoints, dim=-1)
+		ade = distance.mean()
+		fde = distance[:, -1].mean()
+		speed_mae = F.l1_loss(pred['pred_speed'] * 12., speed * 12.)
 
-		batch_throttle_l1 /= B
-		batch_steer_l1 /= B
-		batch_brake_l1 /= B
+		self.log("val_graph_loss", graph_loss, sync_dist=True, batch_size=B)
+		self.log('val_speed_loss', speed_loss, sync_dist=True, batch_size=B)
+		self.log('val_wp_loss_loss', wp_loss, sync_dist=True, batch_size=B)
+		self.log('val_loss', val_loss, sync_dist=True, batch_size=B)
+		self.log('val_ADE', ade, sync_dist=True, batch_size=B)
+		self.log('val_FDE', fde, sync_dist=True, batch_size=B)
+		self.log('val_speed_mae_mps', speed_mae, sync_dist=True, batch_size=B)
 
-		future_feature_loss = 0
-		future_action_loss = 0
-		for i in range(self.config.pred_len-1):
-			dist_sup = Beta(batch['future_action_mu'][i], batch['future_action_sigma'][i])
-			dist_pred = Beta(pred['future_mu'][i], pred['future_sigma'][i])
-			kl_div = torch.distributions.kl_divergence(dist_sup, dist_pred)
-			future_action_loss += torch.mean(kl_div[:, 0]) *0.5 + torch.mean(kl_div[:, 1]) *0.5
-			future_feature_loss += F.mse_loss(pred['future_feature'][i], batch['future_feature'][i]) * self.config.features_weight
-		future_feature_loss /= self.config.pred_len
-		future_action_loss /= self.config.pred_len
-
-		val_loss = wp_loss + batch_throttle_l1 + 5*batch_steer_l1 + batch_brake_l1 + graph_loss
-
-		self.log("val_graph_loss", graph_loss.item(), sync_dist=True)
-		self.log("val_action_loss", action_loss.item(), sync_dist=True)
-		self.log('val_speed_loss', speed_loss.item(), sync_dist=True)
-		self.log('val_value_loss', value_loss.item(), sync_dist=True)
-		self.log('val_feature_loss', feature_loss.item(), sync_dist=True)
-		self.log('val_wp_loss_loss', wp_loss.item(), sync_dist=True)
-		self.log('val_future_feature_loss', future_feature_loss.item(), sync_dist=True)
-		self.log('val_future_action_loss', future_action_loss.item(), sync_dist=True)
-		self.log('val_loss', val_loss.item(), sync_dist=True)
-
-		return action_loss.item(), speed_loss.item(), value_loss.item(), feature_loss.item(), \
-			wp_loss.item(), future_feature_loss.item(), future_action_loss.item(), val_loss.item(), \
-			graph_loss.item(), gt_graph, pred['graph']
+		return speed_loss.detach(), wp_loss.detach(), val_loss.detach(), \
+			graph_loss.detach(), gt_graph.detach(), pred['graph'].detach(), B, ade.detach(), fde.detach(), speed_mae.detach()
 
 	def validation_epoch_end(self, outputs):
-		total_action_loss = 0
-		total_speed_loss = 0
-		total_value_loss = 0
-		total_feature_loss = 0
-		total_wp_loss = 0
-		total_future_feature_loss = 0
-		total_future_action_loss = 0
-		total_val_loss = 0
-
-		total_graph_loss = 0
+		if not outputs:
+			return
 		total_gt_graph = []
 		total_pred_graph = []
-
-		for action_loss, speed_loss, value_loss, feature_loss, wp_loss, future_feature_loss,\
-				future_action_loss, val_loss, graph_loss, gt_graph, pred_graph in outputs:
-			total_action_loss += action_loss
-			total_speed_loss += speed_loss
-			total_value_loss += value_loss
-			total_feature_loss += feature_loss
-			total_wp_loss += wp_loss
-			total_future_feature_loss += future_feature_loss
-			total_future_action_loss += future_action_loss
-			total_val_loss += val_loss
-			total_graph_loss += graph_loss
+		# Weighted sums, then reduce across DDP ranks before reporting means.
+		totals = torch.zeros(8, dtype=torch.float64, device=outputs[0][0].device)
+		for speed_loss, wp_loss, val_loss, graph_loss, gt_graph, pred_graph, B, ade, fde, speed_mae in outputs:
+			totals[:7] += torch.stack([speed_loss, wp_loss, val_loss, graph_loss, ade, fde, speed_mae]).double() * B
+			totals[7] += B
 			total_gt_graph.append(gt_graph)
 			total_pred_graph.append(pred_graph)
+		if torch.distributed.is_available() and torch.distributed.is_initialized():
+			torch.distributed.all_reduce(totals)
+		total_speed_loss, total_wp_loss, total_val_loss, total_graph_loss, total_ade, total_fde, total_speed_mae = (totals[:7] / totals[7]).tolist()
 
-		f1_graph_overall, f1_graph_cate, f1_graph_mean = Gragh_Metric(total_gt_graph, total_pred_graph)
 		iou_graph = Cal_IoU(total_gt_graph, total_pred_graph)
+		f1_graph_overall, f1_graph_cate, f1_graph_mean = Gragh_Metric(total_gt_graph, total_pred_graph, confmat=iou_graph)
 
 		val_info = """
 		epoch {0}
@@ -358,15 +295,22 @@ class CR_planner(pl.LightningModule):
 		graph_overall: {4}
 		graph_mean: {5}
 		\ngraph_iou: \n{6}
+		val_wp_loss: {7}
+		val_speed_loss: {8}
+		val_ADE (m): {9}
+		val_FDE (m): {10}
+		val_speed_MAE (m/s): {11}
 		
 				""".format(self.val_counter,
 							total_val_loss, total_graph_loss,
-							f1_graph_cate, f1_graph_overall, f1_graph_mean, iou_graph
+							f1_graph_cate, f1_graph_overall, f1_graph_mean, iou_graph,
+							total_wp_loss, total_speed_loss, total_ade, total_fde, total_speed_mae
 							)
-		print(val_info)
-		result_file = './log.txt'
-		with open(result_file, 'a') as f:
-			f.write(val_info)
+		if self.global_rank == 0:
+			print(val_info)
+			result_file = './log.txt'
+			with open(result_file, 'a') as f:
+				f.write(val_info)
 		self.val_counter += 2
 
 
@@ -385,6 +329,7 @@ if __name__ == "__main__":
 	parser.add_argument('--checkpoint', type=str, default=None, help='Path to checkpoint for resuming training')
 	parser.add_argument('--resume_epoch', type=int, default=None, help='Resume training from this epoch')
 	parser.add_argument('--lr_factor', type=float, default=0.5, help='Factor to reduce learning rate when resuming training')
+	parser.add_argument('--pretrain', type=str, default=None, help='Optional model initialization checkpoint (not optimizer resume)')
 
 	parser.add_argument(
 		'--detach_graph_grad',
@@ -406,9 +351,11 @@ if __name__ == "__main__":
 	config = GlobalConfig()
 	config.detach_graph_grad = args.detach_graph_grad
 	config.graph_num_classes = args.graph_num_classes
+	if args.pretrain is not None:
+		config.pretrain_ckpt = args.pretrain
 
-	train_set = CR_Data(root=config.root_dir_all, data_folders=config.train_data, img_aug=config.img_aug)
-	val_set = CR_Data(root=config.root_dir_all, data_folders=config.val_data,)
+	train_set = CR_Data(root=config.root_dir_all, data_folders=config.train_data, img_aug=config.img_aug, pred_len=config.pred_len)
+	val_set = CR_Data(root=config.root_dir_all, data_folders=config.val_data, pred_len=config.pred_len)
 	dataloader_train = DataLoader(train_set, batch_size=args.batch_size, shuffle=True, num_workers=8)
 	dataloader_val = DataLoader(val_set, batch_size=args.batch_size, shuffle=False, num_workers=8)
 
@@ -445,11 +392,3 @@ if __name__ == "__main__":
 	trainer = pl.Trainer.from_argparse_args(args, **trainer_kwargs)
 
 	trainer.fit(model, dataloader_train, dataloader_val)
-
-
-
-
-
-
-
-

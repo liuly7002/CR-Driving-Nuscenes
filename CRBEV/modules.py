@@ -15,8 +15,7 @@ class TransformModule(nn.Module):
 			fc_transform = nn.Sequential(
 						nn.Linear(dim[0] * dim[1], dim[0] * dim[1]),
 						nn.ReLU(),
-						nn.Linear(dim[0] * dim[1], dim[0] * dim[1]),
-						nn.ReLU()
+						nn.Linear(dim[0] * dim[1], dim[0] * dim[1])
 					)
 			self.mat_list += [fc_transform]
 
@@ -98,10 +97,10 @@ class EnhancedGraph(nn.Module):
 
 		self.front_enhance = nn.ModuleDict({
 			'main': nn.Sequential(
-				nn.Conv2d(256, 256, kernel_size=3, padding=1),
+				nn.Conv2d(256, 256, kernel_size=3, padding=1, bias=False),
 				nn.GroupNorm(16, 256),
 				nn.ReLU(inplace=True),
-				nn.Conv2d(256, 256, kernel_size=3, padding=1),
+				nn.Conv2d(256, 256, kernel_size=3, padding=1, bias=False),
 				nn.GroupNorm(16, 256),
 				nn.ReLU(inplace=True)
 			),
@@ -128,7 +127,7 @@ class EnhancedGraph(nn.Module):
 		})
 
 		self.classifier = nn.Sequential(
-			nn.Conv2d(256, 256, kernel_size=3, padding=1),
+			nn.Conv2d(256, 256, kernel_size=3, padding=1, bias=False),
 			nn.GroupNorm(16, 256),
 			nn.ReLU(inplace=True),
 			nn.Dropout2d(0.1),
@@ -170,7 +169,8 @@ class EnhancedGraph(nn.Module):
 
 		front_enhanced = front_enhanced + front_region
 
-		enhanced_feat[:, :, :H//3, :] = front_enhanced
+		# Avoid modifying front_region's saved autograd view in-place.
+		enhanced_feat = torch.cat([front_enhanced, enhanced_feat[:, :, H//3:, :]], dim=2)
 
 		out = self.classifier(enhanced_feat)
 

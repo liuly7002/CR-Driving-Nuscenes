@@ -5,13 +5,25 @@ import json
 
 
 def List2List(List):
-	Arr1 = np.array(List[:-1]).reshape(-1, List[0].shape[1])
-	Arr2 = np.array(List[-1]).reshape(-1, List[0].shape[1])
-	Arr = np.vstack((Arr1, Arr2))
+	# Handle a single batch and a smaller final batch without ragged arrays.
+	return np.concatenate([np.asarray(item).reshape(-1) for item in List]).tolist()
 
-	return [i for item in Arr for i in item]
+def Gragh_Metric(total_gt_graph, total_pred_graph, confmat=None):
+	if confmat is not None:
+		# Use the already reduced global confusion matrix in distributed validation.
+		num_classes = confmat.num_classes
+		labels = list(range(num_classes))
+		gt_graph_list = np.repeat(labels, num_classes)
+		pred_graph_list = np.tile(labels, num_classes)
+		weights = confmat.mat.detach().cpu().numpy().reshape(-1)
+		keep = weights > 0
+		gt_graph_list, pred_graph_list, weights = gt_graph_list[keep], pred_graph_list[keep], weights[keep]
+		return (
+			f1_score(gt_graph_list, pred_graph_list, labels=labels, average='micro', sample_weight=weights, zero_division=0),
+			classification_report(gt_graph_list, pred_graph_list, labels=labels, sample_weight=weights, zero_division=0),
+			f1_score(gt_graph_list, pred_graph_list, labels=labels, average='macro', sample_weight=weights, zero_division=0)
+		)
 
-def Gragh_Metric(total_gt_graph, total_pred_graph):
 	graph_num = len(total_gt_graph)
 	gt_graph_list = []
 	pred_graph_list = []

@@ -4,18 +4,19 @@ class GlobalConfig:
 	""" base architecture configurations """
 	# Data
 	seq_len = 1 # input timesteps
-	pred_len = 4 # future waypoints predicted
+	pred_len = 6 # future waypoints predicted (nuScenes keyframes, ~3 s)
 
 	# data root for pretrain
 	# root_dir_all = "PATH/TO/PRETRAIN-DATA/"
 	# data root for training
 	#root_dir_all = "/home/kemove/ll/PPBEV/Data"
-	root_dir_all = "/media/kemove/8T/ll/1/CR-Driving/Data"
+	# root_dir_all = "/media/kemove/8T/ll/1/CR-Driving/Data"
+	root_dir_all = "/media/kemove/8T/ll/1/CR-Driving-Nuscenes/data/sets/nuscenes"
 
-	train_towns = ['train_data']
-	val_towns   = ['val_data']
+	train_towns = ['nuscenes_crbev_packed/train']
+	val_towns   = ['nuscenes_crbev_packed/val']
 	train_data, val_data = [], []
-	for town in train_towns:		
+	for town in train_towns:
 		train_data.append(os.path.join(root_dir_all, town))
 		# train_data.append(os.path.join(root_dir_all, town+'_addition'))
 	for town in val_towns:
@@ -33,7 +34,7 @@ class GlobalConfig:
 
 	# Controller
 	turn_KP = 0.75
-	turn_KI = 0.75
+	turn_KI = 0.5
 	turn_KD = 0.3
 	turn_n = 40 # buffer size
 
@@ -60,7 +61,10 @@ class GlobalConfig:
 	graph_weight = 1.0
 
 	graph_num_classes = 6
+	detach_graph_grad = False
 
+	# Optional TCP initialization; not required for nuScenes training.
+	pretrain_ckpt = './pretrain_weight.ckpt'
 
 	rl_ckpt = "roach/log/ckpt_11833344.pth"
 

@@ -148,6 +148,12 @@ class CRPlan(nn.Module):
 				nn.Linear(512, 256),
 			)
 
+		# nuScenes: retain legacy modules for checkpoint compatibility, but freeze
+		# every unused branch before DDP wraps the model (find_unused_parameters=False).
+		for branch in (self.join_ctrl, self.value_branch_traj, self.value_branch_ctrl,
+		               self.policy_head, self.decoder_ctrl, self.output_ctrl,
+		               self.dist_mu, self.dist_sigma, self.init_att, self.wp_att, self.merge):
+			branch.requires_grad_(False)
 
 	def forward(self, img, state, target_point, lambda_t, detach_graph_grad=False):
 
@@ -166,11 +172,9 @@ class CRPlan(nn.Module):
 		measurement_feature = self.measurements(state)
 		
 		j_traj = self.join_traj(torch.cat([feature_emb, measurement_feature], 1))
-		outputs['pred_value_traj'] = self.value_branch_traj(j_traj)
-		outputs['pred_features_traj'] = j_traj
+		# No Roach value or feature distillation targets in nuScenes.
 		z = j_traj
 		output_wp = list()
-		traj_hidden_state = list()
 
 		x = torch.zeros(size=(z.shape[0], 2), dtype=z.dtype).type_as(z)
 
@@ -178,7 +182,6 @@ class CRPlan(nn.Module):
 		for _ in range(self.config.pred_len):
 			x_in = torch.cat([x, target_point], dim=1)
 			z = self.decoder_traj(x_in, z)
-			traj_hidden_state.append(z)
 			dx = self.output_traj(z)
 			x = dx + x
 			output_wp.append(x)
@@ -321,9 +324,9 @@ class CRPlan(nn.Module):
 
 		metadata = {
 			'speed': float(speed.astype(np.float64)),
-			'steer': float(steer),
-			'throttle': float(throttle),
-			'brake': float(brake),
+			'steer': float(steer.astype(np.float64)),
+			'throttle': float(throttle.astype(np.float64)),
+			'brake': float(brake.astype(np.float64)),
 			'wp_4': tuple(waypoints[3].astype(np.float64)),
 			'wp_3': tuple(waypoints[2].astype(np.float64)),
 			'wp_2': tuple(waypoints[1].astype(np.float64)),
